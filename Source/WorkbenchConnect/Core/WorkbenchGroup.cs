@@ -20,7 +20,7 @@ public class WorkbenchGroup : IExposable
     internal WorkbenchGroupManager? manager;
     internal int overlayFrame = -1;
 
-    private LinkTable<Building_WorkTable, Bill> table = new();
+    private LinkTable<Building_WorkTable, Bill> table = new(BillSettings.Stamp);
 
     // Only used while saving and loading.
     private List<Building_WorkTable>? savedMembers;
@@ -154,6 +154,14 @@ public class WorkbenchGroup : IExposable
             SyncSettings(row);
     }
 
+    // Pasting over an existing bill can change just the people filter, outside the settings hash.
+    // A new bill gets its copies when the entire paste has finished.
+    internal void ApplyPastedSettings(Bill bill)
+    {
+        if (table.TryGetRow(bill, out var row))
+            CopySettings(row, bill, pasted: true);
+    }
+
     /// <summary>A copy finished some repetitions; the others count them too.</summary>
     internal void OnRepeatsDone(Bill_Production bill, int done)
     {
@@ -166,7 +174,7 @@ public class WorkbenchGroup : IExposable
                 other.repeatCount = Math.Max(0, other.repeatCount - done);
         }
 
-        table.Restamp(row, BillSettings.Stamp);
+        table.Restamp(row);
     }
 
     /// <summary>How many other copies of the bill are being made right now.</summary>
@@ -202,7 +210,30 @@ public class WorkbenchGroup : IExposable
 
         foreach (var member in table.Members)
             GroupRegistry.Set(member, this);
+        RestoreIncompletePastes();
         Sync();
+    }
+
+    // Before 2.0.2 a paste could be saved with one configured bill and untouched 1x copies.
+    // Only repair that exact pattern within a linked row. Other rows, even for the same recipe,
+    // cannot tell us what the player intended.
+    private void RestoreIncompletePastes()
+    {
+        foreach (var row in table.Rows)
+        {
+            var copies = row.Copies.Values;
+            var source = copies.OfType<Bill_Production>().FirstOrDefault(bill =>
+                bill.repeatMode != BillRepeatModeDefOf.RepeatCount || bill.repeatCount > 1);
+            if (source == null || !copies.Any(bill => bill is Bill_Production { repeatCount: 1 } other
+                    && other.repeatMode == BillRepeatModeDefOf.RepeatCount))
+                continue;
+
+            // The parameterless constructor supplies the game's defaults without allocating a load ID.
+            // Require identical ingredient filters as well, so a customized 1x bill is left alone.
+            int blank = BillSettings.Stamp(new Bill_Production { ingredientFilter = source.ingredientFilter });
+            if (copies.All(bill => bill == source || (bill.recipe == source.recipe && BillSettings.Stamp(bill) == blank)))
+                CopySettings(row, source, pasted: true);
+        }
     }
 
     /// <summary>Gives each bench found for a pre-2.0 group its own copies of the group's bills.</summary>
@@ -237,6 +268,8 @@ public class WorkbenchGroup : IExposable
 
         if (Scribe.mode == LoadSaveMode.Saving)
         {
+            // The map writes components before the workbenches. Flush edits made since the last frame check.
+            SyncSettings();
             savedMembers = table.Members.ToList();
             savedRows = table.Rows.Select(row => new LinkedBillRecord(row.Copies.Values)).ToList();
         }
@@ -258,7 +291,7 @@ public class WorkbenchGroup : IExposable
 
     private void RestoreTable()
     {
-        table = new LinkTable<Building_WorkTable, Bill>();
+        table = new LinkTable<Building_WorkTable, Bill>(BillSettings.Stamp);
         if (savedMembers != null)
         {
             foreach (var member in savedMembers)
@@ -286,16 +319,23 @@ public class WorkbenchGroup : IExposable
 
     private void SyncSettings(LinkTable<Building_WorkTable, Bill>.Row row)
     {
-        var changed = table.FindChanged(row, BillSettings.Stamp, IsOnSelectedBench);
-        if (changed == null)
-            return;
+        var changed = table.FindChanged(row, IsOnSelectedBench);
+        if (changed != null)
+            CopySettings(row, changed);
+    }
 
+    private void CopySettings(LinkTable<Building_WorkTable, Bill>.Row row, Bill source, bool pasted = false)
+    {
         foreach (var copy in row.Copies.Values)
         {
-            if (copy != changed)
-                BillSettings.Copy(changed, copy);
+            if (copy == source)
+                continue;
+
+            BillSettings.Copy(source, copy);
+            if (pasted)
+                PersonCounter.Copy(source, copy);
         }
-        table.Restamp(row, BillSettings.Stamp);
+        table.Restamp(row);
     }
 
     private Building_WorkTable? ReorderedMember() =>

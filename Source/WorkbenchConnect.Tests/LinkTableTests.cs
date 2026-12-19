@@ -25,7 +25,7 @@ public class LinkTableTests
         public override string ToString() => Recipe;
     }
 
-    private readonly LinkTable<Bench, Bill> table = new();
+    private readonly LinkTable<Bench, Bill> table = new(bill => bill.Count);
     private readonly Bench a = new("A");
     private readonly Bench b = new("B");
     private readonly Bench c = new("C");
@@ -304,19 +304,50 @@ public class LinkTableTests
     }
 
     [Fact]
-    public void FindChanged_remembers_first_then_reports_the_moved_copy()
+    public void Paste_that_sets_the_count_after_add_is_visible_on_the_first_check()
+    {
+        Link(a, b, c);
+        var pasted = new Bill("shirt") { Count = 1 };
+        b.Bills.Add(pasted);
+        Sync();
+
+        // Better Workbench Management adds a default bill, then mirrors the clipboard into it.
+        pasted.Count = 7;
+        b.Bills.Add(new Bill("shirt"));
+        Sync();
+
+        var row = table.Rows[0];
+        Assert.Same(pasted, table.FindChanged(row, _ => false));
+        Assert.Null(table.FindChanged(table.Rows[1], _ => false));
+    }
+
+    [Fact]
+    public void Edit_on_a_newly_joined_bench_is_visible_before_the_first_poll()
+    {
+        a.Bills.Add(new Bill("shirt") { Count = 4 });
+        Link(a, b);
+        table.AddMember(c);
+        Sync();
+
+        c.Bills[0].Count = 1;
+
+        Assert.Same(c.Bills[0], table.FindChanged(table.Rows[0], _ => false));
+    }
+
+    [Fact]
+    public void FindChanged_reports_edits_until_restamped()
     {
         a.Bills.Add(new Bill("x"));
         Link(a, b);
         var row = table.Rows[0];
 
-        Assert.Null(table.FindChanged(row, bill => bill.Count, _ => false));
+        Assert.Null(table.FindChanged(row, _ => false));
 
         b.Bills[0].Count = 5;
-        Assert.Same(b.Bills[0], table.FindChanged(row, bill => bill.Count, _ => false));
+        Assert.Same(b.Bills[0], table.FindChanged(row, _ => false));
 
-        table.Restamp(row, bill => bill.Count);
-        Assert.Null(table.FindChanged(row, bill => bill.Count, _ => false));
+        table.Restamp(row);
+        Assert.Null(table.FindChanged(row, _ => false));
     }
 
     [Fact]
@@ -325,13 +356,13 @@ public class LinkTableTests
         a.Bills.Add(new Bill("x"));
         Link(a, b, c);
         var row = table.Rows[0];
-        table.Restamp(row, bill => bill.Count);
+        table.Restamp(row);
 
         a.Bills[0].Count = 1;
         b.Bills[0].Count = 2;
         c.Bills[0].Count = 3;
 
-        Assert.Same(b.Bills[0], table.FindChanged(row, bill => bill.Count, bill => bill == b.Bills[0]));
+        Assert.Same(b.Bills[0], table.FindChanged(row, bill => bill == b.Bills[0]));
     }
 
     [Fact]

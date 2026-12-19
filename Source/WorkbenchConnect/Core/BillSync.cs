@@ -34,6 +34,7 @@ internal static class BillSync
         // Clone() leaves the load ID at -1; the game's paste does the same call.
         clone.InitializeAfterClone();
         target.AddBill(clone);
+        PersonCounter.Copy(source, clone);
         return clone;
     }
 }

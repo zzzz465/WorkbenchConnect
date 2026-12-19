@@ -1,4 +1,7 @@
+using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
 using HarmonyLib;
 using RimWorld;
 using Verse;
@@ -7,6 +10,71 @@ using WorkbenchConnect.Core;
 using WorkbenchConnect.UI;
 
 namespace WorkbenchConnect.Patches;
+
+/// <summary>Let a multi-step paste finish before treating the stack as the new group state.</summary>
+[HarmonyPatch]
+internal static class PastePatches
+{
+    // Harmony treats an empty target list as an invalid patch.
+    private static bool Prepare() => TargetMethods().Any();
+
+    private static IEnumerable<MethodBase> TargetMethods()
+    {
+        // Better Workbench Management adds a blank 1x bill before copying the settings into it.
+        if (GenTypes.GetTypeInAnyAssembly("ImprovedWorkbenches.BillCopyPaste")?.GetMethod(
+                "DoPasteInto", [typeof(Building_WorkTable), typeof(bool)]) is { } paste)
+            yield return paste;
+
+        // Nice Bill Tab temporarily removes the tail of the list around that paste. A sync in
+        // the middle would delete the corresponding bills (including work in progress) elsewhere.
+        if (GenTypes.GetTypeInAnyAssembly("NiceBillTab.Utils")?.GetMethod(
+                "InsertBillBizarre", [typeof(Building_WorkTable), typeof(Action), typeof(int)]) is { } insert)
+            yield return insert;
+
+        // Everybody Gets One attaches its people filter after AddBill on the vanilla clipboard path.
+        if (GenTypes.GetTypeInAnyAssembly("Everybody_Gets_One.CounterClipboardPaste")?.GetMethod(
+                "AddBillAndPasteCounter", [typeof(BillStack), typeof(Bill)]) is { } counterPaste)
+            yield return counterPaste;
+    }
+
+    private static WorkbenchGroup? Group(object target)
+    {
+        var bench = target is BillStack stack ? stack.billGiver as Building_WorkTable : target as Building_WorkTable;
+        return bench == null ? null : GroupRegistry.Of(bench);
+    }
+
+    private static void Prefix(object __0, out BillSync.Scope? __state) =>
+        __state = !BillSync.Suppressed && Group(__0) != null ? BillSync.Suppress() : null;
+
+    private static void Finalizer(object __0, ref BillSync.Scope? __state, Exception? __exception)
+    {
+        if (__state is not { } scope)
+            return;
+
+        __state = null;
+        scope.Dispose();
+        if (__exception == null)
+            Group(__0)?.Sync();
+    }
+}
+
+/// <summary>Better Workbench Management bypasses Everybody Gets One's clipboard.</summary>
+[HarmonyPatch]
+internal static class PastePersonCounterPatch
+{
+    private static MethodBase? TargetMethod() =>
+        GenTypes.GetTypeInAnyAssembly("ImprovedWorkbenches.ExtendedBillDataStorage")?.GetMethod(
+            "MirrorBills", [typeof(Bill_Production), typeof(Bill_Production), typeof(bool), typeof(bool)]);
+
+    private static bool Prepare() => PersonCounter.Available && TargetMethod() != null;
+
+    private static void Postfix(Bill_Production __0, Bill_Production __1, bool __3)
+    {
+        // Only the initial paste. BWM also calls this method repeatedly for its own linked bills.
+        if (__3 && GroupRegistry.Of(__1) is { } group && PersonCounter.Copy(__0, __1))
+            group.ApplyPastedSettings(__1);
+    }
+}
 
 /// <summary>Adding, deleting or reordering a bill on a member does the same on the other members.</summary>
 [HarmonyPatch(typeof(BillStack))]

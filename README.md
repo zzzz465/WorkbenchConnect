@@ -13,7 +13,12 @@ adding, deleting, reordering or editing a bill on one of them does the same on t
   different benches.
 - Adding, deleting and reordering are copied right away through patches on `BillStack`.
 - Settings are edited through plain field writes all over the bill UI, so the mod compares a
-  hash of each copy's settings every 10 frames and copies the one that changed.
+  hash of each copy's settings every 10 frames and copies the one that changed. It records the
+  starting settings as soon as a bill is linked and applies pending edits before saving.
+- The group waits for Better Workbench Management and Nice Bill Tab to finish pasting before
+  it copies the new bills. Inserting a bill keeps later bills and their unfinished work in place.
+- When you paste an Everybody Gets One "X per person" bill, each linked copy gets its own
+  copy of the people filter, including conditions such as adults only.
 - "Do X times" counts across the group. A finished repetition lowers the count everywhere, and
   a pawn does not start a copy when the copies already in progress cover every remaining
   repetition.
@@ -23,6 +28,13 @@ adding, deleting, reordering or editing a bill on one of them does the same on t
 - Each workbench saves its own bills; the group only saves references to the copies. Removing
   the mod leaves every workbench with its bills.
 - Saves from 1.x versions (shared bills stored in the group) are converted on load.
+
+### Recovering bills from 2.0.0 or 2.0.1
+
+On load, if one copy of a linked bill still has its repeat settings and all its other copies
+are untouched 1x bills with the same ingredient filter, the configured copy restores the row.
+If every copy already says 1x, paste the original settings onto one copy or set its repeat mode
+again. Separate bills for the same recipe stay independent.
 
 ## Versions
 

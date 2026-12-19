@@ -9,7 +9,7 @@ namespace WorkbenchConnect.Linking;
 /// members' current lists, carries out the returned plan with game calls, and attaches the
 /// copies it created.
 /// </summary>
-public sealed class LinkTable<TMember, TItem>
+public sealed class LinkTable<TMember, TItem>(Func<TItem, int> stamp)
     where TMember : class
     where TItem : class
 {
@@ -88,6 +88,9 @@ public sealed class LinkTable<TMember, TItem>
         Detach(row, member);
         row.copies[member] = item;
         rowOf[item] = row;
+        // A caller can finish configuring a new item immediately after adding it.
+        // Waiting for the first poll would silently accept that edit as the baseline.
+        row.stamps[item] = stamp(item);
     }
 
     /// <summary>
@@ -255,21 +258,15 @@ public sealed class LinkTable<TMember, TItem>
     }
 
     /// <summary>
-    /// Returns a copy whose stamp moved since <see cref="Restamp"/>, preferring one that
-    /// <paramref name="preferred"/> picks. Copies seen for the first time are only remembered.
+    /// Returns a copy changed since attachment or the last <see cref="Restamp"/>,
+    /// preferring one that <paramref name="preferred"/> picks.
     /// </summary>
-    public TItem? FindChanged(Row row, Func<TItem, int> stamp, Func<TItem, bool> preferred)
+    public TItem? FindChanged(Row row, Func<TItem, bool> preferred)
     {
         TItem? changed = null;
         foreach (var item in row.copies.Values)
         {
-            int now = stamp(item);
-            if (!row.stamps.TryGetValue(item, out int before))
-            {
-                row.stamps[item] = now;
-                continue;
-            }
-            if (before == now)
+            if (row.stamps[item] == stamp(item))
                 continue;
 
             if (changed == null || (!preferred(changed) && preferred(item)))
@@ -279,7 +276,7 @@ public sealed class LinkTable<TMember, TItem>
         return changed;
     }
 
-    public void Restamp(Row row, Func<TItem, int> stamp)
+    public void Restamp(Row row)
     {
         foreach (var item in row.copies.Values)
             row.stamps[item] = stamp(item);

@@ -135,6 +135,8 @@ public class DriverComponent : GameComponent
             CheckUniqueLoadIds("after add");
         });
 
+        PlanPaste();
+
         Step("edit settings on C", () =>
         {
             var shirt = (Bill_Production)C.billStack[0];
@@ -239,9 +241,161 @@ public class DriverComponent : GameComponent
             Find.Selector.ClearSelection();
             savedRecipes = new[] { A, B, C }.ToDictionary(b => b.thingIDNumber, Recipes);
             GameDataSaveLoader.SaveGame("WCTest");
+
+            // No intervening frame between the paste, the edit and serialization.
+            AddConfiguredBill();
+            B.billStack.AddBill(NewBill("BasicShirt"));
+            B.billStack.AddBill(NewBill("BasicShirt"));
+            ((Bill_Production)B.billStack[0]).repeatCount = 9;
+            GameDataSaveLoader.SaveGame("WCTestPaste");
+            WriteIncompletePastes("WCTestPaste");
             phase = 1;
-            Reload("WCTest");
+            Reload("WCTestPaste");
         });
+    }
+
+    private static BillRepeatModeDef PasteMode =>
+        DefDatabase<BillRepeatModeDef>.GetNamedSilentFail("TD_XPerPerson") ?? BillRepeatModeDefOf.TargetCount;
+
+    private static void AddConfiguredBill()
+    {
+        var bill = (Bill_Production)NewBill("BasicShirt");
+        B.billStack.AddBill(bill);
+        bill.repeatMode = PasteMode;
+        bill.targetCount = 3;
+        bill.unpauseWhenYouHave = 2;
+        bill.includeEquipped = true;
+        bill.hpRange = new FloatRange(0.3f, 1f);
+    }
+
+    private static void PlanPaste()
+    {
+        Step("configure a new bill after AddBill", () =>
+        {
+            Find.TickManager.CurTimeSpeed = TimeSpeed.Paused;
+            AddConfiguredBill();
+        });
+        Wait(15);
+        Step("verify post-add settings", () => CheckPaste(3));
+
+        // Everybody Gets One keeps the people filter outside Bill_Production.
+        var getCounter = GenTypes.GetTypeInAnyAssembly("Everybody_Gets_One.MapCompExtensions")?.GetMethod("GetPersonCounter");
+        object Filter(Bill bill)
+        {
+            var counter = getCounter!.Invoke(null, [bill])!;
+            return counter.GetType().GetProperty("Children")!.GetValue(counter)!;
+        }
+        object? originalFilter = null;
+        void CheckFilters(int index)
+        {
+            if (originalFilter == null)
+                return;
+
+            var seen = new HashSet<object> { originalFilter };
+            foreach (var bench in new[] { A, B, C })
+            {
+                var filter = Filter(bench.billStack[index]);
+                Check(seen.Add(filter) && filter.GetType().GetField("matchAllQueries")!.GetValue(filter) is false,
+                    $"{bench} has a separate copy of the custom people filter");
+            }
+        }
+
+        if (getCounter != null)
+        {
+            Step("Everybody Gets One clipboard", () =>
+            {
+                var source = B.billStack[3];
+                originalFilter = Filter(source);
+                originalFilter.GetType().GetField("matchAllQueries")!.SetValue(originalFilter, false);
+                GenTypes.GetTypeInAnyAssembly("Everybody_Gets_One.CounterClipboard")!.GetMethod("CopyCounterFor")!
+                    .Invoke(null, [source]);
+                var pasted = source.Clone();
+                pasted.InitializeAfterClone();
+                GenTypes.GetTypeInAnyAssembly("Everybody_Gets_One.CounterClipboardPaste")!.GetMethod("AddBillAndPasteCounter")!
+                    .Invoke(null, [B.billStack, pasted]);
+                CheckFilters(4);
+                B.billStack.Delete(pasted);
+            });
+        }
+
+        // Exercise the actual clipboard and mid-list insertion when those mods are installed.
+        if (GenTypes.GetTypeInAnyAssembly("ImprovedWorkbenches.BillCopyPaste") is { } clipboardType)
+        {
+            var insert = GenTypes.GetTypeInAnyAssembly("NiceBillTab.Utils")?.GetMethod("InsertBillBizarre");
+            var clipboard = Activator.CreateInstance(clipboardType);
+            Bill? tail = null;
+            Step("Better Workbench Management paste", () =>
+            {
+                clipboardType.GetMethod("DoCopy", [typeof(Bill_Production)])!.Invoke(clipboard, [B.billStack[3]]);
+                void Paste() => clipboardType.GetMethod("DoPasteInto", [typeof(Building_WorkTable), typeof(bool)])!
+                    .Invoke(clipboard, [B, false]);
+                tail = A.billStack[2];
+                if (insert == null)
+                    Paste();
+                else
+                    insert.Invoke(null, [B, (Action)Paste, 1]);
+            });
+            Wait(15);
+            Step("verify clipboard paste", () =>
+            {
+                int pasted = insert == null ? 4 : 1;
+                CheckPaste(pasted);
+                CheckFilters(pasted);
+                Check(!tail!.deleted && A.billStack.Bills.Contains(tail), "inserting preserves following bills on other benches");
+                CheckUniqueLoadIds("after clipboard paste");
+                if (originalFilter != null)
+                {
+                    // Paste settings onto an existing bill whose only difference is the people filter.
+                    foreach (var bench in new[] { A, B, C })
+                    {
+                        var filter = Filter(bench.billStack[pasted]);
+                        filter.GetType().GetField("matchAllQueries")!.SetValue(filter, true);
+                    }
+                    clipboardType.GetMethod("DoPasteInto", [typeof(Bill_Production)])!.Invoke(clipboard, [B.billStack[pasted]]);
+                    CheckFilters(pasted);
+                }
+                B.billStack.Delete(B.billStack[pasted]);
+            });
+        }
+
+        Step("remove test bill", () =>
+        {
+            B.billStack.Delete(B.billStack[3]);
+            ExpectAll("BasicShirt,Pants,Duster", "paste left the original bills alone");
+            foreach (var bench in new[] { A, B, C })
+                Check(((Bill_Production)bench.billStack[0]) is { repeatCount: 1 } shirt
+                    && shirt.repeatMode == BillRepeatModeDefOf.RepeatCount, $"{bench} kept its separate 1x shirt bill");
+        });
+    }
+
+    private static void CheckPaste(int index)
+    {
+        foreach (var bench in new[] { A, B, C })
+        {
+            var copy = (Bill_Production)bench.billStack[index];
+            Check(copy.repeatMode == PasteMode && copy.targetCount == 3 && copy.unpauseWhenYouHave == 2
+                && copy.includeEquipped && Math.Abs(copy.hpRange.min - 0.3f) < 0.001f,
+                $"{bench} pasted {PasteMode.defName} with its settings (got {copy.repeatMode.defName}, target {copy.targetCount})");
+        }
+    }
+
+    // Recreate an old, partially synchronized save. Both rows have a configured copy on B.
+    // In the second row a 1x copy has its own settings, making recovery ambiguous.
+    private static void WriteIncompletePastes(string name)
+    {
+        string path = GenFilePaths.FilePathForSavedGame(name);
+        var doc = new XmlDocument();
+        doc.Load(path);
+        XmlNode SavedBill(Building_WorkTable bench, int index) =>
+            doc.SelectSingleNode($"//thing[id='{bench.ThingID}']/billStack/bills/li[{index + 1}]")!;
+        foreach (int index in new[] { 3, 4 })
+        {
+            var source = SavedBill(B, index);
+            source["repeatMode"]!.InnerText = PasteMode.defName;
+            source["targetCount"]!.InnerText = "7";
+        }
+        SavedBill(C, 4)["storeMode"]!.InnerText = BillStoreModeDefOf.DropOnFloor.defName;
+        doc.Save(path);
     }
 
     private static void PlanReloaded()
@@ -250,9 +404,21 @@ public class DriverComponent : GameComponent
         {
             var group = GroupOf(A);
             Check(group != null && GroupOf(B) == group && GroupOf(C) == group, "group restored");
+            CheckUniqueLoadIds("after load");
+            CheckPaste(2);
+            foreach (var bench in new[] { A, B, C })
+            {
+                Check(((Bill_Production)bench.billStack[0]).repeatCount == 9, $"{bench} edit immediately before save restored");
+                var repaired = (Bill_Production)bench.billStack[3];
+                Check(repaired.repeatMode == PasteMode && repaired.targetCount == 7, $"{bench} incomplete paste repaired");
+            }
+            Check(((Bill_Production)C.billStack[4]).repeatMode == BillRepeatModeDefOf.RepeatCount
+                && ((Bill_Production)C.billStack[4]).GetStoreMode() == BillStoreModeDefOf.DropOnFloor,
+                "customized 1x copy was not overwritten");
+            while (B.billStack.Count > 2)
+                B.billStack.Delete(B.billStack[2]);
             foreach (var bench in new[] { A, B, C })
                 Check(Recipes(bench) == savedRecipes[bench.thingIDNumber], $"{bench} bills restored ({Recipes(bench)})");
-            CheckUniqueLoadIds("after load");
             A.billStack.AddBill(NewBill("Duster"));
             ((Bill_Production)B.billStack[0]).repeatCount = 4;
         });
@@ -334,11 +500,21 @@ public class DriverComponent : GameComponent
             }
 
             var tailoring = DefDatabase<WorkTypeDef>.GetNamed("Tailoring");
+            // Random quick-test colonists can be incapable of tailoring or still in drop pods.
+            int available = Map.mapPawns.FreeColonists.Count(p => p.Spawned && !p.Downed && !p.WorkTypeIsDisabled(tailoring));
+            foreach (var bench in new[] { A, B, C }.Skip(available))
+            {
+                var pawn = PawnGenerator.GeneratePawn(new PawnGenerationRequest(PawnKindDefOf.Colonist, Faction.OfPlayer,
+                    forceGenerateNewPawn: true, validatorPreGear: p => !p.WorkTypeIsDisabled(tailoring)));
+                GenSpawn.Spawn(pawn, bench.InteractionCell, Map);
+            }
             int crafters = 0;
             foreach (var pawn in Map.mapPawns.FreeColonists)
             {
                 if (pawn.WorkTypeIsDisabled(tailoring))
                     continue;
+                for (int hour = 0; hour < 24; hour++)
+                    pawn.timetable.SetAssignment(hour, TimeAssignmentDefOf.Work);
                 pawn.workSettings.EnableAndInitialize();
                 foreach (var work in DefDatabase<WorkTypeDef>.AllDefs)
                 {
